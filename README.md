@@ -1,153 +1,113 @@
-# Hippocampus Segmentation: NCA & nnUNet Approaches
+# Neural Cellular Automata for Hippocampus Segmentation
 
-> Two complementary implementations for hippocampus segmentation (Medical Segmentation Decathlon Task04):
->
-> 1. **Neural Cellular Automata (NCA)** — a proof-of-concept exploring self-repair properties in segmentation
-> 2. **nnUNet** — a state-of-the-art self-configuring medical segmentation framework
+Can a segmentation model fix itself after part of it gets wiped out? That was the question behind this project, which I worked on as a lab project at TU Darmstadt.
 
-Inspired by [Growing Neural Cellular Automata](https://distill.pub/2020/growing-ca/)
-(Mordvintsev et al., 2020) and [nnU-Net: a self-configuring method](https://www.nature.com/articles/s41592-020-01008-z)
-(Isensee et al., 2021), applied to 2D hippocampus segmentation from the
-[Medical Segmentation Decathlon Task04](http://medicaldecathlon.com/).
+We trained a tiny Neural Cellular Automaton (NCA) to segment the hippocampus in brain MRI slices, then deliberately destroyed chunks of its internal state halfway through inference to see if it would grow the segmentation back. Spoiler: it mostly does. To keep ourselves honest, we also trained nnU-Net on the same data as a strong conventional baseline.
 
-## Hardware Target
-- **GPU**: NVIDIA GTX 1650 (4 GB VRAM)
-- **RAM**: 8–16 GB
+The idea comes from [Growing Neural Cellular Automata](https://distill.pub/2020/growing-ca/) (Mordvintsev et al., 2020). The baseline is [nnU-Net](https://www.nature.com/articles/s41592-020-01008-z) (Isensee et al., 2021). Data is Task04 (Hippocampus) from the [Medical Segmentation Decathlon](http://medicaldecathlon.com/).
 
-## Quick Start
+## What we found
 
-### NCA Approach
+- The final NCA has just **9,600 parameters** (about a 60 KB checkpoint) and reaches a **test Dice of 0.717** (best validation 0.748).
+- nnU-Net, with 300k+ parameters, gets **0.789** validation Dice. So it wins on raw accuracy, which is no surprise.
+- Where the NCA gets interesting is damage. After we zero out part of the grid mid-inference:
+  - **10% damage:** it recovers 99–100% of its original Dice. Basically fully healed.
+  - **30% damage:** 79–90% recovery.
+  - **50% damage:** still 75–87% recovery, even with half the state gone.
+
+A regular feedforward U-Net has no way to do this. Once its activations are corrupted, the output is just wrong.
+
+## How we got there
+
+Our first NCA was pretty weak. Most of the gains came from data augmentation (Albumentations + TorchIO) and then giving the model more channels.
+
+| Stage | Channels / hidden | Augmentation | Params | Best val Dice | Test Dice |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Baseline | 16 / 64 | none | 4,352 | 0.563 | 0.560 |
+| Short aug run | 16 / 64 | 60 epochs | 4,352 | 0.568 | 0.568 |
+| Longer aug run | 16 / 64 | 187 epochs | 4,352 | 0.619 | 0.626 |
+| **Final** | **24 / 96** | **180 epochs** | **9,600** | **0.748** | **0.717** |
+
+nnU-Net (2D config, fold 0) used 1.58 GB VRAM and scored 0.786 on the anterior and 0.792 on the posterior hippocampus, measured on 52 held-out validation cases (`results/nnunet_eval/metrics.json`).
+
+## Pictures
+
+NCA vs nnU-Net on a few slices (MRI, ground truth, NCA, nnU-Net, and nnU-Net's error map):
+
+![Model comparison](results/model_comparison_visual.png)
+
+Training curves for both:
+
+![Training curves](results/comparative_training_curves.png)
+
+The NCA healing itself after 35% of its cells are wiped at step 16:
+
+![Healing grid](results/comparative_healing_grid.png)
+
+Recovery across damage levels and timings:
+
+![Repair analysis](results/comparative_repair_analysis.png)
+
+## Running it
+
+Everything was built to fit on a GTX 1650 (4 GB VRAM) with 8–16 GB of RAM.
+
+### NCA
+
 ```bash
-# 1. Install dependencies
 pip install -r requirements.txt
 
-# 2. Download & preprocess data (Task04 Hippocampus)
+# get the data and cut the 3D volumes into 2D slices
 python scripts/download_data.py
 python scripts/preprocess_data.py
 
-# 3. Train the NCA segmentation model (with Albumentations + TorchIO)
-python scripts/train.py --epochs 180 --batch_size 16 --n_channels 24 --hidden_dim 96 --nca_steps_min 20 --nca_steps_max 36 --eval_steps 32 --augment
+# train
+python scripts/train.py --epochs 180 --batch_size 16 --n_channels 24 --hidden_dim 96 \
+  --nca_steps_min 20 --nca_steps_max 36 --eval_steps 32 --augment
 
-# 4. Run the self-repair experiment
+# damage it and watch it repair
 python scripts/repair_experiment.py
 
-# 5. Generate visualizations
+# make the figures
 python scripts/visualize.py
 ```
 
-### nnUNet Approach
-```powershell
-# 1. Install nnUNet
+### nnU-Net
+
+```bash
 pip install nnunetv2
 
-# 2. Set environment variables
-$env:nnUNet_raw          = "e:\Self repairing segmentation\data\nnunet_raw"
-$env:nnUNet_preprocessed = "e:\Self repairing segmentation\data\nnunet_preprocessed"
-$env:nnUNet_results      = "e:\Self repairing segmentation\data\nnunet_results"
+# point these wherever you keep the data
+export nnUNet_raw=data/nnunet_raw
+export nnUNet_preprocessed=data/nnunet_preprocessed
+export nnUNet_results=data/nnunet_results
 
-# 3. Plan & preprocess (already done — skips if outputs exist)
 python -m nnunetv2.experiment_planning.plan_and_preprocess_entrypoints -d 004 -c 2d
-
-# 4. Train (2D config for 4 GB VRAM, fold 0)
 python nnunet/run_training.py --fold 0 --device cuda
-
-# 5. Predict + Evaluate
 python nnunet/run_predict_eval.py --fold 0
 ```
 
-## Project Structure
-```
-├── README.md
-├── requirements.txt
-├── src/                        # NCA implementation
-│   ├── __init__.py
-│   ├── dataset.py              # PyTorch Dataset supporting Albumentations + TorchIO
-│   ├── augmentations.py        # Combined Albumentations & TorchIO pipeline
-│   ├── nca_model.py            # NCA segmentation model
-│   ├── train_utils.py          # Training loop, losses, metrics
-│   ├── damage.py               # Damage/corruption functions
-│   └── visualization.py        # Plotting & GIF generation
-├── scripts/                    # NCA pipeline scripts
-│   ├── download_data.py        # Download Task04 hippocampus
-│   ├── preprocess_data.py      # Extract 2D slices from 3D NIfTI
-│   ├── train.py                # Main NCA training script
-│   ├── repair_experiment.py    # Self-repair sweep experiment
-│   └── visualize.py            # Generate figures & GIFs
-├── nnunet/                     # nnUNet implementation
-│   ├── README.md               # nnUNet-specific instructions
-│   ├── setup_nnunet_dataset.py # One-time dataset setup
-│   ├── run_training.py         # Training launcher
-│   ├── run_predict_eval.py     # Inference + evaluation
-│   ├── train_nnunet.py         # Full pipeline wrapper
-│   └── evaluate_predictions.py # Dice evaluation & comparison
-├── data/                       # Raw & processed data (gitignored)
-├── checkpoints/                # NCA model checkpoints (best_model_aug.pt)
-├── results/                    # Experiment outputs, plots, GIFs
-└── docs/
-    ├── REPORT.md               # Full experimental report & benchmarks
-    └── PROJECT_MANAGEMENT_GUIDE.md
-```
+More detail is in [nnunet/README.md](nnunet/README.md).
 
-## Benchmark & Performance
+## What's where
 
-### NCA Results (Neural Cellular Automata)
+- `src/` – the NCA model, dataset, augmentations, training loop, damage functions and plotting
+- `scripts/` – download, preprocess, train, repair experiment, visualize
+- `nnunet/` – dataset setup, training, prediction and evaluation for nnU-Net
+- `checkpoints/` – trained NCA weights
+- `results/` – plots, GIFs and metrics
+- `docs/REPORT.md` – the full write-up with all the numbers
+- `Hippocampus_Segmentation_NCA_and_nnUNet.pptx` – our presentation
 
-| Experiment Phase | Architecture | Augmentation | Parameters | Best Val Dice | **Test Dice** | Test Loss |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Baseline** | 16 ch, 64 hid | None | 4,352 | `0.5627` | `0.5598` | `0.5432` |
-| **Augmentation (Short)** | 16 ch, 64 hid | Albu + TorchIO (60 ep) | 4,352 | `0.5676` | `0.5681` | `0.5378` |
-| **Augmentation (Extended)** | 16 ch, 64 hid | Albu + TorchIO (187 ep) | 4,352 | `0.6188` | `0.6263` | `0.4768` |
-| **Upgraded Capacity (Final)** | **24 ch, 96 hid** | **Albu + TorchIO (180 ep)** | **9,600** | **`0.7475`** | **`0.7173`** | **`0.3538`** |
+## Corners we cut
 
-### nnUNet Results (2D Configuration)
+We had one small GPU, so:
 
-| Configuration | VRAM | Val Dice (Mean) | Anterior (Label 1) | Posterior (Label 2) | vs. NCA Baseline |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| **`2d` (Fold 0)** | **1.58 GB** | **`0.7887`** | **`0.7857`** | **`0.7917`** | **+0.0412 vs Val / +0.0714 vs Test** |
-
-> Metrics verified empirically on held-out 52 validation cases via `results/nnunet_eval/metrics.json`.
-
-### Visual Comparisons & Cross-Paradigm Analysis
-
-#### 1. Direct Visual Segmentation Comparison (NCA vs nnUNet)
-Comparison across representative axial slices showing raw MRI, Ground Truth, NCA prediction (9.6k parameters), nnUNet prediction (300k+ parameters), and nnUNet error maps (Green=True Positive, Orange=False Positive, Magenta=False Negative):
-
-![Model Visual Comparison](results/model_comparison_visual.png)
-
-#### 2. Comparative Training & Convergence Curves
-Convergence trajectory, validation Dice progression across model iterations, and the efficiency-vs-performance frontier:
-
-![Comparative Training Curves](results/comparative_training_curves.png)
-
-#### 3. Step-by-Step Self-Repair Progression (NCA Healing Grid)
-Iterative state evolution showing how the NCA dynamical system regenerates a segmentation after 35% of its internal cell state is wiped out at Step 16:
-
-![NCA Healing Grid](results/comparative_healing_grid.png)
-
-#### 4. Quantitative Self-Repair Resilience & Capability Matrix
-Quantitative recovery across damage severities (10%, 30%, 50%) and timing regimes, alongside an architectural capability comparison against conventional feedforward U-Nets:
-
-![Self-Repair Analysis](results/comparative_repair_analysis.png)
-
-### Key Results Summary (NCA)
-- **Current Best Validation Dice:** **`0.7475`** (**+18.48%** absolute gain over baseline).
-- **Held-Out Test Set Dice:** **`0.7173`** (**+15.75%** absolute gain / **+28.1%** relative improvement).
-- **Model Efficiency:** Only **9,600 trainable parameters** (~60 KB checkpoint), training in under 1.9 GB VRAM on a GTX 1650.
-- **Self-Repair Properties:**
-  - **10% area damage:** **99.3% – 100.5% recovery** (damage completely healed).
-  - **30% area damage:** **79.1% – 89.7% recovery**.
-  - **50% area damage:** **74.5% – 86.7% recovery** even after half the grid state is destroyed.
-
-Full experimental write-up and analysis: see [docs/REPORT.md](docs/REPORT.md).
-
-Project tracking and documentation steps: see [docs/PROJECT_MANAGEMENT_GUIDE.md](docs/PROJECT_MANAGEMENT_GUIDE.md).
-
-## Shortcuts Taken (NCA)
-- **2D only**: we extract axial slices from 3D volumes instead of doing full 3D NCA.
-- **Small dataset**: 40 volumes (1,044 slices) subset of Task04, not the full dataset.
-- **Small image size**: 64×64 to fit in 4 GB VRAM with fast backprop-through-time.
-- **No baseline comparison**: the nnUNet section now provides a strong baseline.
-- **Simple damage model**: rectangular zero-out regions only.
+- It's 2D only. We take axial slices instead of running a full 3D NCA.
+- We used 40 volumes (1,044 slices), not the whole dataset.
+- Images are downsized to 64×64 so backprop through all the NCA steps fits in memory.
+- Damage is just rectangles zeroed out. Real-world corruption would be messier.
 
 ## License
-MIT — educational proof-of-concept.
+
+MIT. This is a student lab project from TU Darmstadt, a proof-of-concept and not a clinical tool.
